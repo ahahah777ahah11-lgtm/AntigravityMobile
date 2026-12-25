@@ -1,0 +1,83 @@
+name: Android CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: platform-tools
+      - name: Detect project toolchain
+        id: project
+        shell: bash
+        run: |
+          project_dir='.'
+          properties=''
+          if [ -z "$properties" ]; then
+            agp="$(grep -RhoE 'com\.android\.tools\.build:gradle:[0-9]+\.[0-9]+(\.[0-9]+)?|agp[[:space:]]*=[[:space:]]*"[0-9.]+"' --include='*.gradle' --include='*.gradle.kts' --include='*.toml' . | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -n 1 || true)"
+            case "$agp" in
+              8.6.1) version='8.7' ;;
+              *) echo "::error::No Gradle wrapper found and AGP $agp has no verified Gradle mapping."; exit 1 ;;
+            esac
+          else
+            version="$(sed -nE 's#.*gradle-([0-9]+(\.[0-9]+)*)-(bin|all)\.zip.*#\1#p' "$properties" | head -n 1)"
+          fi
+          if [ -z "$version" ]; then echo '::error::Could not detect the project Gradle version.'; exit 1; fi
+          echo "gradle_version=$version" >> "$GITHUB_OUTPUT"
+          echo "project_dir=$project_dir" >> "$GITHUB_OUTPUT"
+      - uses: gradle/actions/setup-gradle@748248ddd2a24f49513d8f472f81c3a07d4d50e1
+        with:
+          gradle-version: ${{ steps.project.outputs.gradle_version }}
+      - name: Install Android platform
+        shell: bash
+        run: |
+          sdk="$(grep -RhoE 'compileSdk[^[:cntrl:]]*|compileSdkVersion[^[:cntrl:]]*' --include='*.gradle' --include='*.gradle.kts' . | grep -oE '[0-9]{2}' | sort -n | tail -n 1)"
+          if [ -n "$sdk" ]; then sdkmanager --install "platforms;android-$sdk"; fi
+      - name: Run tests and build Debug APK
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ -x ./gradlew ]; then gradle_cmd=./gradlew; else gradle_cmd=gradle; fi
+          retry_gradle() {
+            local task="$1" attempt=1 status=0 log="$RUNNER_TEMP/gradle-${1}.log"
+            while [ "$attempt" -le 3 ]; do
+              set +e
+              "$gradle_cmd" "$task" --no-daemon 2>&1 | tee "$log"
+              status=${PIPESTATUS[0]}
+              set -e
+              if [ "$status" -eq 0 ]; then return 0; fi
+              if ! grep -Eqi 'Could not resolve|Could not GET|Read timed out|Connection reset|Temporary failure|HTTP (502|503|504)|Too Many Requests|HTTP 429' "$log"; then return "$status"; fi
+              if [ "$attempt" -eq 3 ]; then return "$status"; fi
+              sleep "$((attempt * 10))"
+              attempt=$((attempt + 1))
+            done
+          }
+          retry_gradle test
+          retry_gradle assembleDebug
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: debug-apk
+          path: '**/build/outputs/apk/debug/**/*.apk'
+          if-no-files-found: error
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4
+        with:
+          name: test-results
+          path: '**/build/test-results/**/*.xml'
+          if-no-files-found: warn
